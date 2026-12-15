@@ -308,6 +308,9 @@ def find_bin(name: str) -> str:
     local = Path.home() / ".local" / "bin" / name
     if local.exists():
         return str(local)
+    bundled = Path(__file__).resolve().parent / name
+    if bundled.exists():
+        return str(bundled)
     return shutil.which(name) or name
 
 

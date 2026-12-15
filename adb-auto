@@ -1,0 +1,168 @@
+#!/bin/bash
+# 自動透過 mDNS 探索所有 Android 無線偵錯裝置並連線 (支援多台裝置同時連線)
+# 用法：
+#   adb-auto          # 探索並連上所有尚未連線的 mDNS 無線裝置
+#   adb-auto --tcpip  # 連上後順便開啟固定 port 5555 (重開機前有效)
+#   ADB_FALLBACK=192.168.x.x:5555 adb-auto  # 指定備用固定 IP:Port
+set -u
+
+ENABLE_TCPIP=0
+for arg in "$@"; do
+    case "$arg" in
+        --tcpip) ENABLE_TCPIP=1 ;;
+    esac
+done
+
+FALLBACK="${ADB_FALLBACK:-}"
+
+# 確保 adb daemon 已啟動 (以便 mDNS 與 USB 探索運作)
+adb start-server >/dev/null 2>&1
+adb reconnect offline >/dev/null 2>&1 || true
+
+# 檢查是否有已插上但未出現在 adb devices 的 USB ADB 裝置 (bInterfaceClass=ff, SubClass=42, Protocol=01)
+# 若端點卡住則自動送出 USBDEVFS_RESET 嘗試喚醒
+check_and_reset_usb_adb() {
+    python3 - << 'PY' 2>/dev/null || true
+import fcntl, glob, os, subprocess, time
+
+USBDEVFS_RESET = 21780
+online = subprocess.check_output(["adb", "devices"], text=True)
+online_serials = {
+    ln.split()[0]
+    for ln in online.splitlines()[1:]
+    if len(ln.split()) >= 2 and ln.split()[1] == "device"
+}
+
+reset_any = False
+for cls_path in glob.glob("/sys/bus/usb/devices/*/bInterfaceClass"):
+    iface_dir = os.path.dirname(cls_path)
+    try:
+        cls = open(cls_path).read().strip()
+        sub = open(os.path.join(iface_dir, "bInterfaceSubClass")).read().strip()
+        pro = open(os.path.join(iface_dir, "bInterfaceProtocol")).read().strip()
+    except OSError:
+        continue
+    if (cls, sub, pro) != ("ff", "42", "01"):
+        continue
+    dev_dir = iface_dir.split(":")[0]
+    try:
+        serial = open(os.path.join(dev_dir, "serial")).read().strip()
+        bus = int(open(os.path.join(dev_dir, "busnum")).read().strip())
+        dev = int(open(os.path.join(dev_dir, "devnum")).read().strip())
+        mfg = open(os.path.join(dev_dir, "manufacturer")).read().strip()
+    except OSError:
+        continue
+    if serial in online_serials:
+        continue
+    node = f"/dev/bus/usb/{bus:03d}/{dev:03d}"
+    try:
+        fd = os.open(node, os.O_WRONLY)
+        try:
+            fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+        except OSError as e:
+            if e.errno != 19:  # ENODEV 表示已觸發重新列舉，屬正常現象
+                raise
+        finally:
+            os.close(fd)
+        reset_any = True
+        print(f"🔌 已偵測到 USB 裝置 {mfg} ({serial}) 未回應，已自動重設 USB 端點")
+    except OSError:
+        print(f"🔌 偵測到 USB 裝置 {mfg} ({serial}) 但權限不足 ({node})")
+
+if reset_any:
+    time.sleep(1.5)
+    subprocess.run(["adb", "kill-server"], capture_output=True)
+    subprocess.run(["adb", "start-server"], capture_output=True)
+    time.sleep(1.5)
+PY
+}
+
+check_and_reset_usb_adb
+
+# 清除殘留的 offline 連線
+while read -r dev state; do
+    if [ -n "$dev" ] && [ "$state" = "offline" ]; then
+        adb disconnect "$dev" >/dev/null 2>&1
+    fi
+done < <(adb devices | tail -n +2)
+
+# 收集目前已經在線的裝置清單
+ONLINE_LIST="$(adb devices | awk 'NR>1 && $2=="device" {print $1}')"
+
+is_already_online() {
+    local name="$1"
+    local addr="$2"
+    if [ -n "$addr" ] && echo "$ONLINE_LIST" | grep -qxF "$addr"; then
+        return 0
+    fi
+    if [ -n "$name" ] && echo "$ONLINE_LIST" | grep -qF "$name"; then
+        return 0
+    fi
+    return 1
+}
+
+# 探索所有 _adb-tls-connect._tcp 服務，合併 adb mdns 與 avahi-browse 結果
+discover_mdns() {
+    {
+        while read -r name svc addr; do
+            if [ -n "$name" ] && [ -n "$addr" ] && [[ "$svc" == *"_adb-tls-connect._tcp"* ]]; then
+                printf '%s\t%s\n' "$name" "$addr"
+            fi
+        done < <(adb mdns services 2>/dev/null | tail -n +2)
+
+        if command -v avahi-browse >/dev/null 2>&1; then
+            avahi-browse -p -t -r _adb-tls-connect._tcp 2>/dev/null \
+                | awk -F';' '$1=="=" && $3=="IPv4" && $8!="" && $9!="" {print $4"\t"$8":"$9}'
+        fi
+    } | awk -F'\t' '!seen[$2]++'
+}
+
+CONNECTED_ANY=0
+NEWLY_CONNECTED=0
+
+while IFS=$'\t' read -r name addr; do
+    [ -z "$addr" ] && continue
+    if is_already_online "$name" "$addr"; then
+        CONNECTED_ANY=1
+        continue
+    fi
+    out="$(adb connect "$addr" 2>&1)"
+    if echo "$out" | grep -qE 'connected to|already connected'; then
+        if adb devices | grep -qE "^${addr}[[:space:]]+device$"; then
+            echo "✅ 已自動連線：$addr ($name)"
+            CONNECTED_ANY=1
+            NEWLY_CONNECTED=1
+            ONLINE_LIST="$(adb devices | awk 'NR>1 && $2=="device" {print $1}')"
+            if [ "$ENABLE_TCPIP" -eq 1 ]; then
+                ip="${addr%:*}"
+                adb -s "$addr" tcpip 5555 >/dev/null 2>&1
+                sleep 1
+                adb connect "${ip}:5555" >/dev/null 2>&1 && echo "✅ 已同時開啟固定 port ${ip}:5555"
+            fi
+        fi
+    fi
+done < <(discover_mdns)
+
+# 若有設定 ADB_FALLBACK 且尚未連線，嘗試備用固定 IP:Port
+if [ -n "$FALLBACK" ] && ! echo "$ONLINE_LIST" | grep -qxF "$FALLBACK"; then
+    out="$(adb connect "$FALLBACK" 2>&1)"
+    if echo "$out" | grep -qE 'connected to|already connected'; then
+        if adb devices | grep -qE "^${FALLBACK}[[:space:]]+device$"; then
+            echo "✅ 已連線 (fallback)：$FALLBACK"
+            CONNECTED_ANY=1
+            NEWLY_CONNECTED=1
+        fi
+    fi
+fi
+
+if [ "$NEWLY_CONNECTED" -eq 0 ] && [ -n "$ONLINE_LIST" ]; then
+    echo "✅ 所有探索到的裝置皆已連線"
+    exit 0
+fi
+
+if [ "$CONNECTED_ANY" -eq 1 ]; then
+    exit 0
+fi
+
+echo "❌ 找不到可連線的無線偵錯裝置，請確認裝置已開啟「無線偵錯」且在同一個 Wi-Fi。" >&2
+exit 1

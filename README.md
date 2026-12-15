@@ -25,13 +25,15 @@
 
 ### 安裝依賴 (Ubuntu / Debian)
 ```bash
-sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 adb
+sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 adb avahi-utils
 ```
 
 ### 安裝依賴 (Arch Linux)
 ```bash
-sudo pacman -S python-gobject gtk4 libadwaita android-tools scrcpy
+sudo pacman -S python-gobject gtk4 libadwaita android-tools scrcpy avahi
 ```
+
+> `install.sh` 會一併安裝隨附的 `adb-auto` 工具至 `~/.local/bin/adb-auto`，供「自動連線裝置」按鈕透過 mDNS (`adb mdns` + `avahi-browse`) 自動探索並連線無線偵錯裝置。
 
 ## 🚀 安裝與執行 (Installation & Usage)
 
