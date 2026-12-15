@@ -20,7 +20,7 @@
 ## 📦 系統需求 (Requirements)
 
 - Linux（Ubuntu / Debian / Arch / Fedora 等，建議 Wayland 或 X11）
-- `scrcpy`（建議 3.x / 5.x 以上）與 `adb`
+- `scrcpy`（建議 3.x / 5.x 以上）與 **`adb >= 35.0.0`**（重要：Ubuntu / Debian `apt` 預設的 `adb 34.0.5` mDNS 探索不穩定，無線 QR 碼配對與自動連線請升級至 `35.0.0` 以上，建議直接使用新版 `scrcpy` 內附的 `adb` 或官方 Android Platform-Tools）
 - Python 3.10+ 與 PyGObject (`GTK4` + `libadwaita`)
 
 ### 安裝依賴 (Ubuntu / Debian)
