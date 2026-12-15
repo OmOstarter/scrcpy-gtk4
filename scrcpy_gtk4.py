@@ -9,6 +9,7 @@ Scrcpy 控制中心 (Native GTK4 + libadwaita · KDE Breeze Dark 風格)
 """
 import json
 import os
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -133,6 +134,12 @@ I18N = {
         "win_title": "自訂視窗標題 (--window-title)",
         "wireless_adb": "無線 ADB 連線",
         "mdns_btn": "透過 mDNS 自動搜尋並連線 (adb-auto)",
+        "qr_pair_btn": "QR Code 無線配對",
+        "qr_pair_title": "無線 ADB QR Code 配對",
+        "qr_pair_hint": "請在 Android 裝置開啟：\n設定 → 開發人員選項 → 無線偵錯 → 使用 QR 碼配對裝置",
+        "qr_waiting": "● 正在等待裝置掃描 QR 碼...",
+        "qr_regen": "重新產生 QR 碼",
+        "qr_close": "關閉",
         "manual_ip_lbl": "指定 IP:Port 連線",
         "manual_connect": "手動連線",
         "conn_maint": "進階連線維護",
@@ -213,6 +220,12 @@ I18N = {
         "win_title": "Custom Window Title (--window-title)",
         "wireless_adb": "Wireless ADB",
         "mdns_btn": "Auto-Discover & Connect via mDNS (adb-auto)",
+        "qr_pair_btn": "QR Code Pairing",
+        "qr_pair_title": "Wireless ADB QR Code Pairing",
+        "qr_pair_hint": "On your Android device, open:\nSettings → Developer options → Wireless debugging → Pair device with QR code",
+        "qr_waiting": "● Waiting for device to scan QR code...",
+        "qr_regen": "Regenerate QR Code",
+        "qr_close": "Close",
         "manual_ip_lbl": "Connect by IP:Port",
         "manual_connect": "Connect",
         "conn_maint": "Advanced Maintenance",
@@ -312,6 +325,150 @@ def find_bin(name: str) -> str:
     if bundled.exists():
         return str(bundled)
     return shutil.which(name) or name
+
+
+# ------------------------------------------------ Pure-Python QR Code (ISO 18004)
+_QR_CAP_L = {1: 17, 2: 32, 3: 53, 4: 78, 5: 106, 6: 134}
+_QR_EC_L = {1: 7, 2: 10, 3: 15, 4: 20, 5: 26, 6: 18}
+_QR_BLK_L = {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 2}
+_QR_TOTAL = {1: 26, 2: 44, 3: 70, 4: 100, 5: 134, 6: 172}
+_QR_ALIGN = {1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34]}
+
+
+def _qr_gf_mul(x: int, y: int) -> int:
+    r = 0
+    for _ in range(8):
+        if y & 1:
+            r ^= x
+        hi = x & 0x80
+        x = (x << 1) & 0xFF
+        if hi:
+            x ^= 0x1D
+        y >>= 1
+    return r
+
+
+def _qr_rs_rem(data: list[int], deg: int) -> list[int]:
+    gen = [1]
+    p = 1
+    for _ in range(deg):
+        ng = [0] * (len(gen) + 1)
+        for i, c in enumerate(gen):
+            ng[i] ^= c
+            ng[i + 1] ^= _qr_gf_mul(c, p)
+        gen = ng
+        p = _qr_gf_mul(p, 2)
+    rem = [0] * deg
+    for b in data:
+        f = b ^ rem[0]
+        rem = rem[1:] + [0]
+        for i in range(deg):
+            rem[i] ^= _qr_gf_mul(gen[i + 1], f)
+    return rem
+
+
+def make_qr_matrix(text: str) -> list[list[bool]]:
+    """純 Python QR Code 產生器 (Byte mode, ECC Level L, Version 1..6)，零外部依賴"""
+    raw = text.encode("utf-8")
+    ver = next(v for v in range(1, 7) if len(raw) <= _QR_CAP_L[v])
+    size = 17 + 4 * ver
+    total_cw = _QR_TOTAL[ver]
+    ec_cw = _QR_EC_L[ver]
+    blocks = _QR_BLK_L[ver]
+    data_cw = total_cw - ec_cw * blocks
+
+    bits = [0, 1, 0, 0]
+    for i in range(7, -1, -1):
+        bits.append((len(raw) >> i) & 1)
+    for b in raw:
+        for i in range(7, -1, -1):
+            bits.append((b >> i) & 1)
+    bits += [0] * min(4, data_cw * 8 - len(bits))
+    while len(bits) % 8:
+        bits.append(0)
+    cw = [sum(bits[i + j] << (7 - j) for j in range(8)) for i in range(0, len(bits), 8)]
+    pad = (0xEC, 0x11)
+    idx = 0
+    while len(cw) < data_cw:
+        cw.append(pad[idx & 1])
+        idx += 1
+
+    blk_len = data_cw // blocks
+    d_blocks = [cw[i * blk_len:(i + 1) * blk_len] for i in range(blocks)]
+    e_blocks = [_qr_rs_rem(b, ec_cw) for b in d_blocks]
+    final_cw = [b[i] for i in range(blk_len) for b in d_blocks] + [b[i] for i in range(ec_cw) for b in e_blocks]
+
+    mat = [[False] * size for _ in range(size)]
+    is_func = [[False] * size for _ in range(size)]
+
+    def set_f(r: int, c: int, val: bool):
+        if 0 <= r < size and 0 <= c < size:
+            mat[r][c] = bool(val)
+            is_func[r][c] = True
+
+    for fr, fc in ((0, 0), (0, size - 7), (size - 7, 0)):
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = fr + dr, fc + dc
+                if 0 <= r < size and 0 <= c < size:
+                    in_outer = 0 <= dr <= 6 and 0 <= dc <= 6
+                    on_border = dr in (0, 6) or dc in (0, 6)
+                    in_center = 2 <= dr <= 4 and 2 <= dc <= 4
+                    set_f(r, c, in_outer and (on_border or in_center))
+
+    for i in range(8, size - 8):
+        set_f(6, i, i % 2 == 0)
+        set_f(i, 6, i % 2 == 0)
+
+    for ar in _QR_ALIGN[ver]:
+        for ac in _QR_ALIGN[ver]:
+            if is_func[ar][ac]:
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    set_f(ar + dr, ac + dc, max(abs(dr), abs(dc)) != 1)
+
+    for i in range(9):
+        if not is_func[8][i]:
+            set_f(8, i, False)
+        if not is_func[i][8]:
+            set_f(i, 8, False)
+    for i in range(8):
+        set_f(8, size - 1 - i, False)
+        set_f(size - 1 - i, 8, False)
+    set_f(size - 8, 8, True)
+
+    all_bits = [(b >> i) & 1 for b in final_cw for i in range(7, -1, -1)]
+    bi = 0
+    up = True
+    c = size - 1
+    while c > 0:
+        if c == 6:
+            c -= 1
+        rows = range(size - 1, -1, -1) if up else range(size)
+        for r in rows:
+            for dc in (0, -1):
+                cc = c + dc
+                if not is_func[r][cc]:
+                    mat[r][cc] = bool(all_bits[bi]) if bi < len(all_bits) else False
+                    bi += 1
+        up = not up
+        c -= 2
+
+    for r in range(size):
+        for c in range(size):
+            if not is_func[r][c] and (r + c) % 2 == 0:
+                mat[r][c] = not mat[r][c]
+
+    fmt = 0b111011111000100  # ECC L + Mask 0
+    fc1 = [(8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8), (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8)]
+    fc2 = [(size - 1, 8), (size - 2, 8), (size - 3, 8), (size - 4, 8), (size - 5, 8), (size - 6, 8), (size - 7, 8),
+           (8, size - 8), (8, size - 7), (8, size - 6), (8, size - 5), (8, size - 4), (8, size - 3), (8, size - 2), (8, size - 1)]
+    for i in range(15):
+        bit = bool((fmt >> (14 - i)) & 1)
+        mat[fc1[i][0]][fc1[i][1]] = bit
+        mat[fc2[i][0]][fc2[i][1]] = bit
+    return mat
 
 
 def load_config() -> dict:
@@ -1097,7 +1254,11 @@ class ScrcpyWindow(Adw.ApplicationWindow):
         btn_mdns = Gtk.Button(label=self.tr("mdns_btn"))
         btn_mdns.add_css_class("start-btn")
         btn_mdns.connect("clicked", self._on_auto_connect)
+        btn_qr = Gtk.Button(label=self.tr("qr_pair_btn"))
+        btn_qr.add_css_class("add-device-btn")
+        btn_qr.connect("clicked", self._on_qr_pair)
         row_auto.append(btn_mdns)
+        row_auto.append(btn_qr)
         c1.append(row_auto)
 
         row_ip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -1904,6 +2065,172 @@ class ScrcpyWindow(Adw.ApplicationWindow):
                 self._log(f"配對失敗：{e}")
             self._refresh_devices_async(silent=False)
         threading.Thread(target=worker, daemon=True).start()
+
+    def _discover_pairing_service(self, service_name: str) -> str | None:
+        """透過 adb mdns 與 avahi-browse 搜尋符合 service_name 的 _adb-tls-pairing._tcp 位址"""
+        try:
+            r = subprocess.run([self.adb_bin, "mdns", "services"], capture_output=True, text=True, timeout=4)
+            for line in r.stdout.splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 3 and parts[0] == service_name and "_adb-tls-pairing._tcp" in parts[1]:
+                    return parts[2]
+        except Exception:
+            pass
+        if shutil.which("avahi-browse"):
+            try:
+                r = subprocess.run(
+                    ["avahi-browse", "-p", "-t", "-r", "_adb-tls-pairing._tcp"],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                )
+                for line in r.stdout.splitlines():
+                    cols = line.split(";")
+                    if len(cols) >= 9 and cols[0] == "=" and cols[2] == "IPv4" and cols[3] == service_name:
+                        if cols[7] and cols[8]:
+                            return f"{cols[7]}:{cols[8]}"
+            except Exception:
+                pass
+        return None
+
+    def _on_qr_pair(self, *_):
+        """開啟 Android 11+ 無線偵錯 QR Code 配對視窗並於背景自動完成 adb pair 與連線"""
+        dlg = Gtk.Window(transient_for=self, modal=True, title=self.tr("qr_pair_title"))
+        dlg.set_default_size(400, 480)
+        dlg.set_resizable(False)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(20)
+        box.set_margin_bottom(20)
+        box.set_margin_start(22)
+        box.set_margin_end(22)
+        dlg.set_child(box)
+
+        hint = Gtk.Label(label=self.tr("qr_pair_hint"), xalign=0.5)
+        hint.set_justify(Gtk.Justification.CENTER)
+        hint.set_wrap(True)
+        hint.add_css_class("device-sub")
+        box.append(hint)
+
+        state: dict[str, object] = {
+            "matrix": [],
+            "stop": threading.Event(),
+        }
+
+        qr_area = Gtk.DrawingArea()
+        qr_area.set_content_width(260)
+        qr_area.set_content_height(260)
+        qr_area.set_halign(Gtk.Align.CENTER)
+
+        def draw_qr(_area, cr, width, height):
+            mat = state["matrix"]
+            cr.set_source_rgb(1.0, 1.0, 1.0)
+            cr.rectangle(0, 0, width, height)
+            cr.fill()
+            if not mat:
+                return
+            n = len(mat)
+            quiet = 4
+            cell = min(width, height) / (n + 2 * quiet)
+            ox = (width - cell * (n + 2 * quiet)) / 2.0
+            oy = (height - cell * (n + 2 * quiet)) / 2.0
+            cr.set_source_rgb(0.0, 0.0, 0.0)
+            for r_idx, row in enumerate(mat):
+                for c_idx, val in enumerate(row):
+                    if val:
+                        cr.rectangle(
+                            ox + (c_idx + quiet) * cell,
+                            oy + (r_idx + quiet) * cell,
+                            cell + 0.35,
+                            cell + 0.35,
+                        )
+            cr.fill()
+
+        qr_area.set_draw_func(draw_qr)
+        box.append(qr_area)
+
+        status_lbl = Gtk.Label(label=self.tr("qr_waiting"), xalign=0.5)
+        status_lbl.set_wrap(True)
+        status_lbl.set_justify(Gtk.Justification.CENTER)
+        status_lbl.add_css_class("device-status-ok")
+        box.append(status_lbl)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_row.set_halign(Gtk.Align.CENTER)
+        btn_regen = Gtk.Button(label=self.tr("qr_regen"))
+        btn_regen.add_css_class("add-device-btn")
+        btn_close = Gtk.Button(label=self.tr("qr_close"))
+        btn_close.add_css_class("start-btn")
+        btn_row.append(btn_regen)
+        btn_row.append(btn_close)
+        box.append(btn_row)
+
+        def start_session():
+            old_stop = state["stop"]
+            if isinstance(old_stop, threading.Event):
+                old_stop.set()
+            stop_ev = threading.Event()
+            state["stop"] = stop_ev
+            svc = f"ADB_WIFI_{secrets.token_hex(4)}"
+            pwd = secrets.token_hex(4)
+            payload = f"WIFI:T:ADB;S:{svc};P:{pwd};;"
+            state["matrix"] = make_qr_matrix(payload)
+            qr_area.queue_draw()
+            status_lbl.set_label(self.tr("qr_waiting"))
+            self._log(f"📱 已產生無線配對 QR 碼 ({svc})，等待裝置掃描...")
+
+            def watcher():
+                subprocess.run([self.adb_bin, "start-server"], capture_output=True)
+                while not stop_ev.is_set():
+                    addr = self._discover_pairing_service(svc)
+                    if addr:
+                        GLib.idle_add(status_lbl.set_label, f"● 偵測到裝置 {addr}，正在配對...")
+                        self._log(f"📡 偵測到 QR 配對裝置：{addr}，執行 adb pair...")
+                        try:
+                            r = subprocess.run(
+                                [self.adb_bin, "pair", addr, pwd],
+                                capture_output=True,
+                                text=True,
+                                timeout=15,
+                            )
+                            msg = (r.stdout + r.stderr).strip()
+                            self._log(msg)
+                            if "Successfully paired" in msg or r.returncode == 0:
+                                GLib.idle_add(status_lbl.set_label, "✅ 配對成功！正在自動連線裝置...")
+                                time.sleep(1.5)
+                                try:
+                                    r2 = subprocess.run([self.adb_auto_bin], capture_output=True, text=True, timeout=12)
+                                    out2 = (r2.stdout + r2.stderr).strip()
+                                    if out2:
+                                        self._log(out2)
+                                except Exception:
+                                    pass
+                                self._refresh_devices_async(silent=False)
+                                GLib.idle_add(status_lbl.set_label, "✅ 配對並連線成功！可關閉此視窗")
+                                return
+                            else:
+                                GLib.idle_add(status_lbl.set_label, f"❌ 配對失敗：{msg}")
+                                return
+                        except Exception as e:
+                            self._log(f"QR 配對失敗：{e}")
+                            GLib.idle_add(status_lbl.set_label, f"❌ 配對失敗：{e}")
+                            return
+                    stop_ev.wait(1.2)
+
+            threading.Thread(target=watcher, daemon=True).start()
+
+        def on_close(*_):
+            ev = state["stop"]
+            if isinstance(ev, threading.Event):
+                ev.set()
+            dlg.close()
+
+        btn_regen.connect("clicked", lambda *_: start_session())
+        btn_close.connect("clicked", on_close)
+        dlg.connect("close-request", lambda *_: (state["stop"].set() if isinstance(state["stop"], threading.Event) else None, False)[1])
+
+        start_session()
+        dlg.present()
 
     def _on_enable_tcpip(self, *_):
         if not self.selected_serial:
