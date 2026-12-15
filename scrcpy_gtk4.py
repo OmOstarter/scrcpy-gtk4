@@ -738,6 +738,7 @@ class ScrcpyWindow(Adw.ApplicationWindow):
         self._build_ui()
         self._refresh_devices_async(silent=True)
         GLib.timeout_add_seconds(8, self._periodic_refresh)
+        GLib.timeout_add(600, self._check_adb_version_startup)
 
     # ------------------------------------------------------------------ styling
     def _apply_font_scale(self, pct: int):
@@ -2305,6 +2306,65 @@ class ScrcpyWindow(Adw.ApplicationWindow):
                 self._log(f"tcpip 失敗：{e}")
             self._refresh_devices_async(silent=False)
         threading.Thread(target=worker, daemon=True).start()
+
+    def _check_adb_version_startup(self) -> bool:
+        """啟動時背景檢查 ADB 版本；若低於 35.0.0 則彈窗詢問使用者是否立即升級"""
+        def worker():
+            ver_tuple, ver_str = self._get_adb_version()
+            if ver_tuple is not None and ver_tuple < (35, 0, 0):
+                GLib.idle_add(self._prompt_adb_update_dialog, ver_str)
+        threading.Thread(target=worker, daemon=True).start()
+        return False
+
+    def _prompt_adb_update_dialog(self, ver_str: str) -> bool:
+        is_zh = self.lang == "zh-TW"
+        title = "偵測到 ADB 版本過舊" if is_zh else "Outdated ADB Detected"
+        body = (
+            f"目前系統的 ADB 版本為 {ver_str}（建議 35.0.0 以上），\n"
+            f"舊版 ADB 的 mDNS 與無線 QR 碼配對可能無法正常運作。\n\n"
+            f"是否要立即自動下載並升級至 Google 官方最新版 ADB？\n"
+            f"（免 sudo，安裝於 ~/.local/bin/adb）"
+            if is_zh
+            else f"Your current ADB version is {ver_str} (35.0.0+ recommended).\n"
+                 f"Older ADB versions may fail with mDNS and Wireless QR Code pairing.\n\n"
+                 f"Would you like to automatically download and install the latest\n"
+                 f"official Android Platform-Tools? (No sudo, installs to ~/.local/bin/adb)"
+        )
+        dlg = Gtk.Window(transient_for=self, modal=True, title=title)
+        dlg.set_default_size(440, 210)
+        dlg.set_resizable(False)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_margin_top(22)
+        box.set_margin_bottom(20)
+        box.set_margin_start(24)
+        box.set_margin_end(24)
+        dlg.set_child(box)
+
+        lbl = Gtk.Label(label=body, xalign=0)
+        lbl.set_wrap(True)
+        box.append(lbl)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_row.set_halign(Gtk.Align.END)
+        btn_later = Gtk.Button(label="暫不更新" if is_zh else "Not Now")
+        btn_later.add_css_class("add-device-btn")
+        btn_now = Gtk.Button(label="立即升級 ADB" if is_zh else "Update ADB Now")
+        btn_now.add_css_class("start-btn")
+
+        def on_update_now(*_):
+            dlg.close()
+            if not self.terminal_open:
+                self._toggle_terminal()
+            self._on_update_adb()
+
+        btn_later.connect("clicked", lambda *_: dlg.close())
+        btn_now.connect("clicked", on_update_now)
+        btn_row.append(btn_later)
+        btn_row.append(btn_now)
+        box.append(btn_row)
+        dlg.present()
+        return False
 
     def _on_update_adb(self, *_args, status_cb=None):
         """背景下載並安裝 Google 官方最新版 Android Platform-Tools 至 ~/.local/bin/adb"""
