@@ -7,9 +7,10 @@ BIN_DIR="$HOME/.local/bin"
 APP_DIR="$HOME/.local/share/applications"
 
 mkdir -p "$BIN_DIR" "$APP_DIR"
-chmod +x "$DIR/scrcpy_gtk4.py" "$DIR/adb-auto"
+chmod +x "$DIR/scrcpy_gtk4.py" "$DIR/adb-auto" "$DIR/update-adb.sh"
 ln -sf "$DIR/scrcpy_gtk4.py" "$BIN_DIR/scrcpy-gtk4"
 ln -sf "$DIR/adb-auto" "$BIN_DIR/adb-auto"
+ln -sf "$DIR/update-adb.sh" "$BIN_DIR/update-adb.sh"
 
 cat > "$APP_DIR/com.andy.ScrcpyGTK4.desktop" <<EOF
 [Desktop Entry]

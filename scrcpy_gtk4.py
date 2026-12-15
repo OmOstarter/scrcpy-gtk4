@@ -148,6 +148,7 @@ I18N = {
         "pair_btn": "配對",
         "enable_5555": "開啟固定 Port 5555 (tcpip)",
         "restart_adb": "重啟 ADB 伺服器",
+        "update_adb": "一鍵升級最新版 ADB",
         "term_title": "終端輸出與 ADB 指令",
         "term_btn": "終端輸出",
         "copy_cmd": "複製 scrcpy 指令",
@@ -234,6 +235,7 @@ I18N = {
         "pair_btn": "Pair",
         "enable_5555": "Enable Fixed Port 5555 (tcpip)",
         "restart_adb": "Restart ADB Server",
+        "update_adb": "Update ADB to Latest",
         "term_title": "Terminal Output & ADB Console",
         "term_btn": "Terminal",
         "copy_cmd": "Copy scrcpy Command",
@@ -1298,10 +1300,14 @@ class ScrcpyWindow(Adw.ApplicationWindow):
         btn_5555 = Gtk.Button(label=self.tr("enable_5555"))
         btn_5555.add_css_class("add-device-btn")
         btn_5555.connect("clicked", self._on_enable_tcpip)
+        btn_upd_adb = Gtk.Button(label=self.tr("update_adb"))
+        btn_upd_adb.add_css_class("add-device-btn")
+        btn_upd_adb.connect("clicked", self._on_update_adb)
         btn_restart = Gtk.Button(label=self.tr("restart_adb"))
         btn_restart.add_css_class("destructive-action")
         btn_restart.connect("clicked", self._on_restart_adb)
         maint_row.append(btn_5555)
+        maint_row.append(btn_upd_adb)
         maint_row.append(btn_restart)
         c2.append(maint_row)
         page.append(c2)
@@ -2144,6 +2150,11 @@ class ScrcpyWindow(Adw.ApplicationWindow):
             warn_lbl.set_justify(Gtk.Justification.CENTER)
             warn_lbl.add_css_class("error")
             box.append(warn_lbl)
+            btn_qr_upd = Gtk.Button(label=self.tr("update_adb"))
+            btn_qr_upd.add_css_class("start-btn")
+            btn_qr_upd.set_halign(Gtk.Align.CENTER)
+            btn_qr_upd.connect("clicked", lambda *_: self._on_update_adb(status_cb=lambda m: GLib.idle_add(status_lbl.set_label, m)))
+            box.append(btn_qr_upd)
             self._log(warn_txt)
 
         state: dict[str, object] = {
@@ -2293,6 +2304,57 @@ class ScrcpyWindow(Adw.ApplicationWindow):
             except Exception as e:
                 self._log(f"tcpip 失敗：{e}")
             self._refresh_devices_async(silent=False)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_adb(self, *_args, status_cb=None):
+        """背景下載並安裝 Google 官方最新版 Android Platform-Tools 至 ~/.local/bin/adb"""
+        script = find_bin("update-adb.sh")
+        if not os.path.exists(script):
+            msg = "找不到 update-adb.sh"
+            self._log(f"❌ {msg}")
+            if status_cb:
+                status_cb(f"❌ {msg}")
+            return
+        self._set_status("正在下載最新版 ADB...")
+        self._log("⬇️ 開始更新 Android Platform-Tools (ADB)...")
+        if status_cb:
+            status_cb("● 正在下載並升級最新版 ADB...")
+
+        def worker():
+            try:
+                proc = subprocess.Popen(
+                    ["bash", script],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    s = line.strip()
+                    if s:
+                        self._log(s)
+                rc = proc.wait()
+                if rc == 0:
+                    self.adb_bin = find_bin("adb")
+                    _, new_ver = self._get_adb_version()
+                    ok_msg = f"✅ ADB 已升級至 {new_ver or '最新版'}"
+                    self._set_status(ok_msg)
+                    if status_cb:
+                        status_cb(ok_msg)
+                    self._refresh_devices_async(silent=False)
+                else:
+                    err_msg = f"❌ ADB 更新失敗 (exit={rc})"
+                    self._set_status(err_msg)
+                    if status_cb:
+                        status_cb(err_msg)
+            except Exception as e:
+                err_msg = f"❌ ADB 更新失敗：{e}"
+                self._log(err_msg)
+                self._set_status("ADB 更新失敗")
+                if status_cb:
+                    status_cb(err_msg)
+
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_restart_adb(self, *_):

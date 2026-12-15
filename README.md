@@ -33,7 +33,7 @@ sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 adb ava
 sudo pacman -S python-gobject gtk4 libadwaita android-tools scrcpy avahi
 ```
 
-> `install.sh` 會一併安裝隨附的 `adb-auto` 工具至 `~/.local/bin/adb-auto`，供「自動連線裝置」按鈕透過 mDNS (`adb mdns` + `avahi-browse`) 自動探索並連線無線偵錯裝置。
+> `install.sh` 會一併安裝隨附的 `adb-auto`（mDNS 自動探索連線）與 `update-adb.sh`（免 `sudo` 一鍵下載 Google 官方最新版 `adb` 至 `~/.local/bin/adb`）。您也可以直接在軟體內的「**連線管理 → 一鍵升級最新版 ADB**」或於終端執行 `./update-adb.sh` 完成升級。
 
 ## 🚀 安裝與執行 (Installation & Usage)
 
