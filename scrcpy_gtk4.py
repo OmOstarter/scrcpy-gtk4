@@ -9,9 +9,12 @@ Scrcpy 控制中心 (Native GTK4 + libadwaita · KDE Breeze Dark 風格)
 """
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
+import socket
+import struct
 import subprocess
 import threading
 import time
@@ -315,6 +318,92 @@ DEFAULT_CONFIG = {
 
 def make_default_profile() -> dict:
     return json.loads(json.dumps(DEFAULT_DEVICE_PROFILE))
+
+
+def _dns_read_name(buf: bytes, off: int) -> tuple[str, int]:
+    labels = []
+    jumped = False
+    orig_off = off
+    seen = set()
+    while off < len(buf):
+        if off in seen:
+            break
+        seen.add(off)
+        ln = buf[off]
+        if ln == 0:
+            off += 1
+            break
+        if (ln & 0xC0) == 0xC0:
+            if off + 1 >= len(buf):
+                break
+            ptr = ((ln & 0x3F) << 8) | buf[off + 1]
+            if not jumped:
+                orig_off = off + 2
+                jumped = True
+            off = ptr
+        else:
+            off += 1
+            labels.append(buf[off:off + ln].decode("utf-8", errors="ignore"))
+            off += ln
+    return ".".join(labels), (orig_off if jumped else off)
+
+
+def mdns_query(service_type: str, timeout: float = 1.2) -> list[tuple[str, str, int]]:
+    """純 Python mDNS (UDP 224.0.0.251:5353) 探索，不依賴 avahi-utils 或 adb 內建 mDNS"""
+    qname = b"".join(
+        bytes([len(p)]) + p.encode()
+        for p in (service_type.strip(".") + ".local").split(".")
+    ) + b"\x00"
+    # 送出 unicast-preferred (0x8001) 查詢，讓 Android 直接回傳到本 socket
+    pkt = struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0) + qname + struct.pack("!HH", 12, 0x8001)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.settimeout(0.25)
+    srvs: dict[str, tuple[str, int]] = {}
+    ips: dict[str, str] = {}
+    try:
+        sock.bind(("", 0))
+        sock.sendto(pkt, ("224.0.0.251", 5353))
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                data, _ = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) < 12:
+                continue
+            _, _, qd, an, ns, ar = struct.unpack("!HHHHHH", data[:12])
+            off = 12
+            for _ in range(qd):
+                _, off = _dns_read_name(data, off)
+                off += 4
+            for _ in range(an + ns + ar):
+                if off >= len(data):
+                    break
+                name, off = _dns_read_name(data, off)
+                if off + 10 > len(data):
+                    break
+                rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", data[off:off + 10])
+                off += 10
+                rdata_off = off
+                off += rdlen
+                if rtype == 33 and rdlen >= 6:  # SRV
+                    _prio, _wt, port = struct.unpack("!HHH", data[rdata_off:rdata_off + 6])
+                    target, _ = _dns_read_name(data, rdata_off + 6)
+                    srvs[name] = (target.lower(), port)
+                elif rtype == 1 and rdlen == 4:  # A
+                    ips[name.lower()] = socket.inet_ntoa(data[rdata_off:rdata_off + 4])
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    res = []
+    for inst, (host, port) in srvs.items():
+        if host in ips:
+            res.append((inst, ips[host], port))
+    return res
 
 
 def find_bin(name: str) -> str:
@@ -2067,15 +2156,24 @@ class ScrcpyWindow(Adw.ApplicationWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _discover_pairing_service(self, service_name: str) -> str | None:
-        """透過 adb mdns 與 avahi-browse 搜尋符合 service_name 的 _adb-tls-pairing._tcp 位址（相容 Android 自動附加的 (2)/(5) 後綴）"""
+        """透過 1) 內建純 Python mDNS、2) adb mdns services、3) avahi-browse 搜尋 _adb-tls-pairing._tcp"""
+        # 1) 內建純 Python mDNS (跨發行版、零依賴，相容舊版 adb 與未裝 avahi-utils 的電腦)
+        for inst, ip, port in mdns_query("_adb-tls-pairing._tcp", timeout=1.0):
+            if inst.startswith(service_name):
+                return f"{ip}:{port}"
+
+        # 2) adb mdns services (用正則同時相容 Tab、空白、(N) 後綴與尾端點)
         try:
             r = subprocess.run([self.adb_bin, "mdns", "services"], capture_output=True, text=True, timeout=4)
             for line in r.stdout.splitlines()[1:]:
-                cols = [c.strip() for c in line.split("\t") if c.strip()]
-                if len(cols) >= 3 and cols[0].startswith(service_name) and "_adb-tls-pairing._tcp" in cols[1]:
-                    return cols[2]
+                if line.strip().startswith(service_name):
+                    m = re.search(r"_adb-tls-pairing\._tcp\.?\s+(\S+:\d+)", line)
+                    if m:
+                        return m.group(1)
         except Exception:
             pass
+
+        # 3) avahi-browse 備援
         if shutil.which("avahi-browse"):
             try:
                 r = subprocess.run(
@@ -2203,6 +2301,19 @@ class ScrcpyWindow(Adw.ApplicationWindow):
                             if "Successfully paired" in msg or r.returncode == 0:
                                 GLib.idle_add(status_lbl.set_label, "✅ 配對成功！正在自動連線裝置...")
                                 time.sleep(1.5)
+                                pair_ip = addr.rsplit(":", 1)[0].strip("[]")
+                                # 先用內建純 Python mDNS 找同 IP 的 _adb-tls-connect._tcp 直接連線
+                                for _inst, cip, cport in mdns_query("_adb-tls-connect._tcp", timeout=1.5):
+                                    if cip == pair_ip:
+                                        rc = subprocess.run(
+                                            [self.adb_bin, "connect", f"{cip}:{cport}"],
+                                            capture_output=True,
+                                            text=True,
+                                            timeout=8,
+                                        )
+                                        cmsg = (rc.stdout + rc.stderr).strip()
+                                        if cmsg:
+                                            self._log(cmsg)
                                 try:
                                     r2 = subprocess.run([self.adb_auto_bin], capture_output=True, text=True, timeout=12)
                                     out2 = (r2.stdout + r2.stderr).strip()
