@@ -2067,13 +2067,13 @@ class ScrcpyWindow(Adw.ApplicationWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _discover_pairing_service(self, service_name: str) -> str | None:
-        """透過 adb mdns 與 avahi-browse 搜尋符合 service_name 的 _adb-tls-pairing._tcp 位址"""
+        """透過 adb mdns 與 avahi-browse 搜尋符合 service_name 的 _adb-tls-pairing._tcp 位址（相容 Android 自動附加的 (2)/(5) 後綴）"""
         try:
             r = subprocess.run([self.adb_bin, "mdns", "services"], capture_output=True, text=True, timeout=4)
             for line in r.stdout.splitlines()[1:]:
-                parts = line.split()
-                if len(parts) >= 3 and parts[0] == service_name and "_adb-tls-pairing._tcp" in parts[1]:
-                    return parts[2]
+                cols = [c.strip() for c in line.split("\t") if c.strip()]
+                if len(cols) >= 3 and cols[0].startswith(service_name) and "_adb-tls-pairing._tcp" in cols[1]:
+                    return cols[2]
         except Exception:
             pass
         if shutil.which("avahi-browse"):
@@ -2084,11 +2084,16 @@ class ScrcpyWindow(Adw.ApplicationWindow):
                     text=True,
                     timeout=4,
                 )
+                fallback_addr = None
                 for line in r.stdout.splitlines():
                     cols = line.split(";")
-                    if len(cols) >= 9 and cols[0] == "=" and cols[2] == "IPv4" and cols[3] == service_name:
+                    if len(cols) >= 9 and cols[0] == "=" and cols[3].startswith(service_name):
                         if cols[7] and cols[8]:
-                            return f"{cols[7]}:{cols[8]}"
+                            if "." in cols[7]:
+                                return f"{cols[7]}:{cols[8]}"
+                            fallback_addr = f"[{cols[7]}]:{cols[8]}"
+                if fallback_addr:
+                    return fallback_addr
             except Exception:
                 pass
         return None
